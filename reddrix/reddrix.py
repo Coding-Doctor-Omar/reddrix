@@ -1,5 +1,5 @@
-from playwright.async_api import TimeoutError as PlaywrightTimeoutError, Error, Browser, BrowserContext, Page
-from .exceptions import AntiBotBlockError, FatalAntiBotBlockError, NotInitializedError, InvalidRequestError
+from playwright.async_api import TimeoutError as PlaywrightTimeoutError, Error, Browser, BrowserContext, Page, Response
+from .exceptions import AntiBotBlockError, BootstrapError, FatalAntiBotBlockError, NotInitializedError, InvalidRequestError
 from wreq.exceptions import StatusError, TimeoutError as wTimeoutError, BuilderError
 from wreq import Cookie, Jar, Client, Proxy, SameSite, redirect
 from urllib.parse import urlencode, urlparse, quote, unquote
@@ -68,6 +68,8 @@ def auto_retry(max_attempts: int):
                             raise FatalAntiBotBlockError(f"Error fetching URL: {url}\n\nError Message: Cookies expired, and attempts have been exhausted.")
 
                         async with COOKIE_LOCK:
+                            if not scraper.started:
+                                raise NotInitializedError("Cookie refresh failed. Start a new session.")
                             if current_time - scraper.cookies_last_accessed_at >= 15:
                                 await scraper.refresh_cookies()
 
@@ -242,13 +244,40 @@ class Reddrix:
             )
     
     async def __aenter__(self):
-        initialization_successful = False
         self.log("INITIALIZING SCRAPER")
+        await self.__bootstrap()
+        self.started = True
+        self.log("BEGINNING SCRAPING")
+        return self
+
+    @staticmethod
+    def __check_document(response: Response | None, stage: str):
+        if response is None:
+            raise BootstrapError(stage, "missing_document")
+        if response.status >= 400:
+            raise BootstrapError(
+                stage, "http_error", status_code=response.status,
+                retry_after=response.headers.get("retry-after"),
+            )
+
+    def __is_main_document(self, response: Response) -> bool:
+        if not response.request.is_navigation_request() or 300 <= response.status < 400:
+            return False
+        try:
+            frame = response.frame
+        except Error:
+            # A navigation can arrive before Playwright has a frame for it.
+            return False
+        return frame == self.__page.main_frame
+
+    async def __bootstrap(self):
         for attempt in range(1, MAX_COOKIE_RETRIES + 1):
+            stage = "browser"
+            ready = False
             try:
                 proxy_url = self.new_proxy_url()
                 parsed_url = urlparse(proxy_url)
-                self.__camoufox = AsyncCamoufox(
+                camoufox = AsyncCamoufox(
                     os=CAMOUFOX_PLATFORMS[system().lower()],
                     headless="virtual" if shutil.which("Xvfb") is not None else True,
                     humanize=True,
@@ -259,36 +288,47 @@ class Reddrix:
                     } if proxy_url else None,
                     geoip=True
                 )
-                self.__browser = await self.__camoufox.__aenter__()
+                self.__browser = await camoufox.__aenter__()
+                self.__camoufox = camoufox
                 self.__context = await self.__browser.new_context()
                 self.__page = await self.__context.new_page()
-                
-                await self.__page.goto("https://www.google.com/", wait_until="domcontentloaded")
+
+                stage = "initial_navigation"
+                initial = await self.__page.goto("https://www.google.com/", wait_until="domcontentloaded")
+                self.__check_document(initial, stage)
+
+                stage = "reddit_navigation"
                 js_expression = r'() => {let anchor = Object.assign(document.createElement("a"), {id: "custom", href: "COOKIE_URL", textContent: "Go", style: {cssText: "display:inline-block;padding:8px"}}); anchor.click();}'
                 js_expression = js_expression.replace("COOKIE_URL", COOKIE_URL)
-                await self.__page.evaluate(js_expression)
-                
-                try:
-                    await self.__page.wait_for_url(lambda url: "solution" in url, timeout=1500)
-                except PlaywrightTimeoutError:
-                    pass
-                
-                await self.__page.wait_for_load_state("domcontentloaded")
-                
-                if "blocked by network security" in (await self.__page.content()).lower():
-                    raise ValueError
-                elif "prove your humanity" in (await self.__page.content()).lower():
-                    raise ValueError
-                
+                # Register before the click. A load-state wait alone can resolve
+                # against the previous document while the destination is pending.
+                async with self.__page.expect_response(self.__is_main_document, timeout=15000) as navigation:
+                    await self.__page.evaluate(js_expression)
+                response = await navigation.value
+                if urlparse(response.url).hostname != urlparse(COOKIE_URL).hostname:
+                    raise BootstrapError(stage, "unexpected_destination")
+                self.__check_document(response, stage)
+                await self.__page.wait_for_url(response.url, wait_until="domcontentloaded", timeout=15000)
+
+                stage = "reddit_document"
+                body = (await self.__page.locator("body").inner_text(timeout=15000)).lower()
+                if not await self.__page.locator("#login-button").is_visible():
+                    if "blocked by network security" in body:
+                        raise BootstrapError(stage, "network_security_message", status_code=response.status)
+                    if "prove your humanity" in body:
+                        raise BootstrapError(stage, "challenge_message", status_code=response.status)
+
+                stage = "login_selector"
                 await self.__page.wait_for_selector("#login-button", timeout=15000)
-                
+
+                stage = "session_setup"
                 if self.__stealth:
                     self.__cookies = await self.__context.cookies()
-                    
+
                     for c in self.__cookies:
                         if c["name"] == "csrf_token":
                             self.__csrf_token = c["value"]
-                    
+
                     self.__interaction_task = asyncio.create_task(self.__interact_naturally_with_reddit())
                 else:
                     self.__cookies = await self.__context.cookies()
@@ -300,138 +340,73 @@ class Reddrix:
                         proxies=[Proxy.all(proxy_url)] if proxy_url else [],
                         redirect=redirect.Policy.limited(5)
                     )
-                    await self.__camoufox.__aexit__(None, None, None)
-                
-                self.started = True
-            except (ValueError, PlaywrightTimeoutError, TimeoutError, Error, UnknownIPLocation) as e:
-                self.log(f"INITIALIZATION ATTEMPT {attempt}/{MAX_COOKIE_RETRIES} FAILED. RETRYING...", level="error")
-                try:
-                    await self.__camoufox.__aexit__(None, None, None)
-                    self.__client.close()
-                    self.__cookie_jar.clear()
-                except AttributeError:
-                    pass
-                
+                    await self.__close_browser()
+
+            except BootstrapError as exc:
+                if (exc.status_code not in (500, 502, 503, 504)
+                        or exc.retry_after is not None or attempt == MAX_COOKIE_RETRIES):
+                    raise
+                self.log(
+                    f"BOOTSTRAP {stage} ATTEMPT {attempt}/{MAX_COOKIE_RETRIES} FAILED "
+                    f"(HTTP {exc.status_code}). RETRYING...", level="error",
+                )
+            except (ValueError, PlaywrightTimeoutError, TimeoutError, Error, UnknownIPLocation) as exc:
+                if attempt == MAX_COOKIE_RETRIES:
+                    raise BootstrapError(stage, "attempts_exhausted") from exc
+                self.log(
+                    f"BOOTSTRAP {stage} ATTEMPT {attempt}/{MAX_COOKIE_RETRIES} FAILED "
+                    f"({type(exc).__name__}). RETRYING...", level="error",
+                )
             else:
-                initialization_successful = True
-                self.started = True
                 self.cookies_last_accessed_at = time.time()
-                break
-        
-        if not initialization_successful:
-            raise FatalAntiBotBlockError(f"FAILED TO CONNECT TO REDDIT AFTER {MAX_COOKIE_RETRIES} ATTEMPTS.")
-        else:
-            self.log("BEGINNING SCRAPING")
-        
-        return self
-    
-    async def __aexit__(self, exc_type, exc, tb):
-        self.is_running = False
-        try:
-            await self.__camoufox.__aexit__(None, None, None)
-            self.__client.close()
-            self.__cookie_jar.clear()
-        except AttributeError:
-            pass
-        
+                ready = True
+                return
+            finally:
+                if not ready:
+                    await self.__close_session()
+
+    async def __close_browser(self):
         if self.__interaction_task:
             self.__interaction_task.cancel()
-        
+            self.__interaction_task = None
+        self.__page = self.__context = self.__browser = None
+        if self.__camoufox is not None:
+            camoufox, self.__camoufox = self.__camoufox, None
+            await camoufox.__aexit__(None, None, None)
+
+    async def __close_session(self):
+        self.__cookies = []
+        self.__csrf_token = None
+        self.cookies_last_accessed_at = 0.0
+        client, self.__client = self.__client, None
+        try:
+            await self.__close_browser()
+        finally:
+            self.__cookie_jar.clear()
+            if client is not None:
+                client.close()
+
+    async def __aexit__(self, exc_type, exc, tb):
+        self.is_running = False
         self.started = False
-    
+        await self.__close_session()
+
     async def refresh_cookies(self):
         if self.cookie_renewal_in_progress:
             return
-        
+
         self.cookie_renewal_in_progress = True
-        cookie_refresh_successful = False
-        self.log("REFRESHING COOKIES...")
-        
+        refreshed = False
         try:
-            await self.__camoufox.__aexit__(None, None, None)
-            self.__client.close()
-            self.__cookie_jar.clear()
-        except AttributeError:
-            pass
-        
-        
-        for attempt in range(1, MAX_COOKIE_RETRIES + 1):
-            try:
-                proxy_url = self.new_proxy_url()
-                parsed_url = urlparse(proxy_url)
-                
-                self.__camoufox = AsyncCamoufox(
-                    os=CAMOUFOX_PLATFORMS[system().lower()],
-                    headless="virtual" if shutil.which("Xvfb") is not None else True,
-                    humanize=True,
-                    proxy={
-                        "server": f"{parsed_url.scheme}://{parsed_url.hostname}:{parsed_url.port}",
-                        "username": parsed_url.username,
-                        "password": parsed_url.password
-                    } if proxy_url else None,
-                    geoip=True
-                )
-                self.__browser = await self.__camoufox.__aenter__()
-                self.__context = await self.__browser.new_context()
-                self.__page = await self.__context.new_page()
-                
-                await self.__page.goto("https://www.google.com/", wait_until="domcontentloaded")
-                js_expression = r'() => {let anchor = Object.assign(document.createElement("a"), {id: "custom", href: "COOKIE_URL", textContent: "Go", style: {cssText: "display:inline-block;padding:8px"}}); anchor.click();}'
-                js_expression = js_expression.replace("COOKIE_URL", COOKIE_URL)
-                await self.__page.evaluate(js_expression)
-                
-                try:
-                    await self.__page.wait_for_url(lambda url: "solution" in url, timeout=1500)
-                except PlaywrightTimeoutError:
-                    pass
-                
-                await self.__page.wait_for_load_state("domcontentloaded")
-                
-                if "blocked by network security" in (await self.__page.content()).lower():
-                    raise ValueError
-                elif "prove your humanity" in (await self.__page.content()).lower():
-                    raise ValueError
-                
-                await self.__page.wait_for_selector("#login-button", timeout=15000)
-                
-                if self.__stealth:
-                    self.__cookies = await self.__context.cookies()
-                    
-                    for c in self.__cookies:
-                        if c["name"] == "csrf_token":
-                            self.__csrf_token = c["value"]
-                    
-                else:
-                    self.__cookies = await self.__context.cookies()
-                    self.__fill_cookie_jar()
-                    self.__client = Client(
-                        emulation=Emulation(profile=Profile.Firefox152, platform=WREQ_PLATFORMS[system().lower()]),
-                        timeout=timedelta(seconds=7),
-                        cookie_provider=self.__cookie_jar,
-                        proxies=[Proxy.all(proxy_url)] if proxy_url else [],
-                        redirect=redirect.Policy.limited(5)
-                    )
-                    await self.__camoufox.__aexit__(None, None, None)
-            except (ValueError, PlaywrightTimeoutError, TimeoutError, Error, UnknownIPLocation):
-                self.log(f"COOKIE REFRESH ATTEMPT {attempt}/{MAX_COOKIE_RETRIES} FAILED. RETRYING...", level="error")
-                try:
-                    await self.__camoufox.__aexit__(None, None, None)
-                    self.__client.close()
-                    self.__cookie_jar.clear()
-                except AttributeError:
-                    pass
-                
-                self.cookies_last_accessed_at = time.time()
-            else:
-                cookie_refresh_successful = True
-                self.log("COOKIE REFRESH SUCCESSFUL")
-                self.cookies_last_accessed_at = time.time()
-                break
-        
-        if not cookie_refresh_successful:
-            raise FatalAntiBotBlockError(f"FAILED TO REFRESH COOKIES AFTER {MAX_COOKIE_RETRIES} ATTEMPTS.")
-        
-        self.cookie_renewal_in_progress = False
+            self.log("REFRESHING COOKIES...")
+            await self.__close_session()
+            await self.__bootstrap()
+            refreshed = True
+            self.log("COOKIE REFRESH SUCCESSFUL")
+        finally:
+            if not refreshed:
+                self.started = False
+            self.cookie_renewal_in_progress = False
     
     async def __interact_naturally_with_reddit(self):
         """Human-like behavior for long-lived sessions (for stealth mode only)."""
@@ -638,6 +613,8 @@ class Reddrix:
             
             while self.cookie_renewal_in_progress:
                 await asyncio.sleep(0.07)
+            if not self.started:
+                raise NotInitializedError("Cookie refresh failed. Start a new session.")
             
             if not self.__stealth:
                 try:
@@ -694,6 +671,8 @@ class Reddrix:
             
             while self.cookie_renewal_in_progress:
                 await asyncio.sleep(0.07)
+            if not self.started:
+                raise NotInitializedError("Cookie refresh failed. Start a new session.")
             
             if not self.__stealth:
                 try:
@@ -1036,11 +1015,5 @@ class Reddrix:
                     break
         finally:
             self.is_running = False
-            
-            try:
-                await self.__camoufox.__aexit__(None, None, None)
-                self.__interaction_task.cancel()
-            except (AttributeError, ValueError):
-                pass
-            
             runner.cancel()
+            await self.__close_browser()
